@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Chat slim",
-    "description": "Folds contiguous successful tool-call runs in the Web chat into one summary and trims long tool output, repeated request headers, and injected context. Only the history sent to the client changes; session logs, model context, and tool execution are untouched. It runs automatically after installation. To see full history again, disable Chat slim on the Plugins page and reopen the session. Summary labels are in English.",
+    "title": "Chat history slimming",
+    "description": "Folds contiguous successful tool-call runs (two or more calls) in the Web chat into one summary and trims long tool output, repeated request headers, and injected context. Only the history sent to the client changes; session logs, model context, and tool execution are untouched. After installation, make sure it is enabled (choose Enable now in the install dialog); no further setup is needed. To see full history again, disable Chat history slimming on the Plugins page and reopen the session. Limits and summary language are set through the plugin config; summary labels default to English.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -8,6 +8,7 @@ Discover indexes list plugins published on npm, so an npm release is the way to 
 
 ```sh
 npm login
+npm install
 npm test
 npm pack --dry-run
 npm publish --access public

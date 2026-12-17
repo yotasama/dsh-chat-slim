@@ -8,12 +8,12 @@ A host plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-har
 
 ## What it changes
 
-- Folds a contiguous run of two or more successful tool calls and results into one synthetic tool/result pair named `Tool call summary`. The summary reports the call count, step count, and the most frequent tools.
-- Shortens tool arguments and results. Successful tool output is capped at 300 characters and failed output at 1,024 characters; error details are preserved.
-- Keeps only one copy of each distinct request header per history window and removes tool descriptions from request headers.
-- Collapses injected context (including `runtime-context`, `time-context`, and `skill-catalog`) and drops repeated setup noise.
-- Reduces reasoning content to an 80-character preview. Snapshots keep only the latest assistant reasoning, and history pages omit reasoning entirely.
-- Truncates real user text only above 50,000 characters.
+- Folds a contiguous run of two or more successful tool calls and their results into one synthetic tool/result pair named `Tool call summary`. The summary reports the call count, step count, and the most frequent tools. A single successful call stays expanded.
+- Shortens tool arguments and results. By default, successful tool output is capped at 300 characters and failed output at 1,024 characters; error details are preserved.
+- Keeps only one copy of each distinct request header per history window; request headers keep the call configuration and tool names, while tool descriptions and input schemas are omitted.
+- Collapses injected context (including `runtime-context`, `time-context`, and `skill-catalog`) into omission markers or drops it in history pages.
+- Reduces reasoning content to an 80-character preview by default. Snapshots keep only the latest assistant reasoning, and history pages omit reasoning entirely.
+- Truncates real user text only above 50,000 characters by default.
 - Preserves sequence positions with inert `x` events marked `ignorable: true`, because the browser journal requires a contiguous sequence.
 
 The full, untrimmed data remains in the session log on disk.
@@ -24,23 +24,48 @@ The full, untrimmed data remains in the session log on disk.
 dsh plugin --profile web add dsh-chat-slim
 ```
 
+From the Web UI, open **Plugins** → **Add plugin**, enter `dsh-chat-slim`, install it, and choose **Enable now** in the finished dialog. Closing the dialog instead leaves it installed but off; switch **Chat history slimming** on later from **Plugins**.
+
 From GitHub before or instead of an npm release:
 
 ```sh
 dsh plugin --profile web add github:yotasama/dsh-chat-slim
 ```
 
-There are no dependencies or build scripts. Pinning a version (for example `dsh-chat-slim@0.1.0`) is recommended when trying a release you just published, because pnpm may resolve an unpinned spec to a version that is at least 24 hours old.
+There are no build scripts. The single peer dependency, `@deepseek-ai/schemastery`, is provided by DSH. Pinning a version (for example `dsh-chat-slim@0.1.0`) is recommended when trying a release you just published, because pnpm may resolve an unpinned spec to a version that is at least 24 hours old.
 
 ## Verify
 
-1. Open the **Plugins** page and confirm **Chat slim** is installed with the chat-bubble icon and that its detail page shows the preview image.
-2. Open a long session, reload it, and find a run of at least two successful tool calls. It should appear as one **Tool call summary** row. Long tool output should contain markers such as `…[omitted 120 chars]`.
-3. Disable **Chat slim** on the **Plugins** page and reopen the session. The original full history should return, because the log was never changed.
+1. Open the **Plugins** page and confirm **Chat history slimming** is installed, enabled, and shows the chat-bubble icon; its detail page should show the preview image.
+2. Open a long session and reload it. A run of at least two successful tool calls should appear as one **Tool call summary** row. A single successful call stays expanded, and its long tool output should contain markers such as `…[omitted 120 chars]`.
+3. Disable **Chat history slimming** on the **Plugins** page and reopen the session. The original full history should return, because the log was never changed. If the open session still shows trimmed entries, reload the page.
+
+## Configuration
+
+The plugin works with its defaults. It has no in-app settings form. To change them, add an id-targeted override to your profile's `cordis.patch.yml`; on a loopback browser, the Settings header's **Open configuration file** action opens that file.
+
+```yaml
+- id: dsh-chat-slim
+  config:
+    language: zh
+    maxToolResultChars: 500
+```
+
+A matching patch replaces the row's whole `config`; fields you omit use the defaults below.
+
+| Field | Default | Accepted values | Meaning |
+|---|---|---|---|
+| `language` | `en` | `en`, `zh` | Labels used by the synthetic summary and omission markers. |
+| `maxToolResultChars` | `300` | 1–1,000,000 | Character cap for successful tool output. |
+| `maxFailedToolResultChars` | `1024` | 1–1,000,000 | Character cap for failed tool output. |
+| `maxReasoningPreviewChars` | `80` | 1–10,000 | Character cap for reasoning previews in live frames and follow snapshots; history pages omit reasoning. |
+| `maxUserTextChars` | `50000` | 1–10,000,000 | Character cap for real user text. |
+
+Values outside the accepted range prevent the plugin row from activating.
 
 ## Disable and remove
 
-To stop trimming, disable **Chat slim** on the **Plugins** page. No settings page or configuration is required.
+To stop trimming, disable **Chat history slimming** on the **Plugins** page. No configuration is required to disable it.
 
 ```sh
 # remove the bundle from a profile
@@ -50,21 +75,22 @@ dsh plugin --profile web remove dsh-chat-slim
 ## Compatibility and limitations
 
 - **DSH versions:** requires `^0.3.0-rc.2`; tested against DSH 0.3.0-rc.2. Use the DSH version's own Node requirement (Node `^24.22.3 || >=26.13.1` at the time of writing).
-- **Implementation:** this is a host-side plugin that wraps `sessionController.follow`, `page`, and `events`. `page` is deprecated in favour of `events`; both are wrapped so current and future clients are covered. These are internal method shapes, so a DSH upgrade may require a plugin update. The version range is intentionally capped.
+- **Implementation:** this is a host-side plugin that wraps `sessionController.follow`, `page`, and `events`. `page` is deprecated in favour of `events`; both are wrapped so current and future clients are covered. These are internal method shapes, so a DSH upgrade may require a plugin update. The range `^0.3.0-rc.2` accepts DSH 0.3.x versions up to `<0.4.0`.
 - **Other clients:** trimming happens at the session controller, so every client that uses those methods sees the trimmed payload, not only the stock Web chat.
-- **UI labels:** the generated summary and omission labels are in English.
+- **Labels:** the generated summary and omission labels follow the `language` setting (`en` by default; `zh` is available).
 - **Interaction with other plugins:** avoid stacking another plugin that also rewrites session history. Multiple wrappers can double-trim the same window or fight over surface records.
 - **Not for API consumers:** synthetic tool summaries and inert `x` records exist only on the wire. Code that needs exact historical tool output should read the session log or run with this plugin disabled.
 - **No performance guarantee:** the plugin reduces payload and render work in principle, but no benchmark is included; the gain depends on the session and its tool output.
 - **Not affiliated with DeepSeek.** It is a community plugin.
 
-Original tool output is not shown by the compacted view. Disable the plugin and reopen the session to see it, or inspect/export the session log with DSH tooling.
+Original tool output is not shown by the compacted view. To see it, disable the plugin and reopen the session; if the open session still shows trimmed entries, reload the page. You can also read the complete durable history without disabling the plugin with **Copy Session as Markdown** or **Download session log** from the Session Header's more-actions menu, or with `/export`.
 
 ## Development
 
-Requires a Node version supported by DSH. There are no runtime dependencies.
+Requires a Node version supported by DSH. DSH provides the single peer dependency, `@deepseek-ai/schemastery`; it is also listed as a dev dependency so the tests can import the plugin directly.
 
 ```sh
+npm install       # dev dependency for direct tests
 npm test          # unit tests for the trimming rules and controller wrapper
 node --check index.js
 node --check transform.js
@@ -73,8 +99,8 @@ node --check transform.js
 The tests use only Node's built-in test runner. They cover the pure trimming helpers and the `follow`, `page`, and `events` wrapper lifecycle, including cleanup and failure fallback.
 
 ```text
-index.js          plugin entry: wraps sessionController.follow/page/events
-transform.js      pure wire-trimming helpers
+index.js          plugin entry: Config, lifecycle, and sessionController wrappers
+transform.js      configurable wire-trimming helpers
 locale/           Plugin Manager title and description (en, zh)
 docs/             detail page and preview image
 test/             unit tests and event fixtures

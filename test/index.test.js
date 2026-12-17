@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply, inject, name } from '../index.js'
+import { apply, Config, inject, name } from '../index.js'
 import {
   records,
   toolCall,
@@ -23,8 +23,32 @@ function toolRun() {
     turnStart(1),
     toolCall(2, 'call-a', 'bash', { description: 'List files', command: 'ls' }),
     toolResult(3, 'call-a', 'a'.repeat(1000)),
-    turnEnd(4),
+    toolCall(4, 'call-b', 'read', { file_path: '/tmp/file' }),
+    toolResult(5, 'call-b', 'b'.repeat(1000)),
+    turnEnd(6),
   ])
+}
+
+/** Minimal Cordis context: collect effects so a test can unload the plugin. */
+function activate(controller, config) {
+  const warnings = []
+  const cleanups = []
+  const ctx = {
+    sessionController: controller,
+    logger: { warn: message => warnings.push(message) },
+    effect(setup) {
+      const cleanup = setup()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
+    },
+  }
+  apply(ctx, config)
+  return {
+    warnings,
+    dispose() {
+      for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+    },
+  }
 }
 
 test('the bundle exports the expected identity', () => {
@@ -32,23 +56,30 @@ test('the bundle exports the expected identity', () => {
   assert.deepEqual(inject, ['sessionController'])
 })
 
+test('Config has documented defaults and rejects invalid values', () => {
+  assert.deepEqual(Config({}), {
+    language: 'en',
+    maxToolResultChars: 300,
+    maxFailedToolResultChars: 1024,
+    maxReasoningPreviewChars: 80,
+    maxUserTextChars: 50000,
+  })
+  assert.throws(() => Config({ language: 'fr' }), /language/)
+  assert.throws(() => Config({ maxToolResultChars: 0 }), /maxToolResultChars/)
+})
+
 test('follow, page, and events are wrapped and restored', async () => {
   const pageRecords = toolRun()
   const originalFollow = async function* () {
-    yield { type: 'snapshot', cursor: 4, records: pageRecords, hasMore: false }
-    yield { type: 'event', event: toolResult(5, 'call-b', 'b'.repeat(1000)) }
+    yield { type: 'snapshot', cursor: 6, records: pageRecords, hasMore: false }
+    yield { type: 'event', event: toolResult(7, 'call-c', 'b'.repeat(1000)) }
     yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: 'raw' } }
   }
   const originalPage = async () => ({ records: pageRecords, hasMore: false })
   const originalEvents = async () => ({ records: pageRecords, hasMore: false })
   const controller = { follow: originalFollow, page: originalPage, events: originalEvents }
-  const warnings = []
-  const ctx = {
-    sessionController: controller,
-    logger: { warn: message => warnings.push(message) },
-  }
 
-  const dispose = apply(ctx)
+  const { dispose, warnings } = activate(controller)
 
   assert.notEqual(controller.follow, originalFollow)
   assert.notEqual(controller.page, originalPage)
@@ -82,13 +113,31 @@ test('follow, page, and events are wrapped and restored', async () => {
   assert.equal(restoredPage.records[2].event.type, 'tool/result')
 })
 
+test('apply uses the validated Config values', async () => {
+  const pageRecords = records([
+    toolResult(2, 'call-a', 'a'.repeat(100)),
+  ])
+  const controller = controllerFor([], pageRecords)
+
+  const { dispose } = activate(controller, {
+    language: 'zh',
+    maxToolResultChars: 10,
+  })
+  const result = await controller.page({})
+  assert.equal(result.records[0].event.type, 'tool/result')
+  assert.equal(result.records[0].event.data.message.content[0].text, `${'a'.repeat(10)}…[已省略 90 字符]`)
+
+  dispose()
+  const restored = await controller.page({})
+  assert.equal(restored.records[0].event.data.message.content[0].text, 'a'.repeat(100))
+})
+
 test('prototype methods are shadowed and then uncovered on cleanup', async () => {
   const pageRecords = toolRun()
   const proto = controllerFor([], pageRecords)
   const controller = Object.create(proto)
-  const ctx = { sessionController: controller, logger: { warn: () => {} } }
 
-  const dispose = apply(ctx)
+  const { dispose } = activate(controller)
 
   assert.equal(Object.hasOwn(controller, 'follow'), true)
   assert.equal(Object.hasOwn(controller, 'page'), true)
@@ -111,11 +160,8 @@ test('a missing events method is skipped without breaking the other methods', as
   }
   const originalPage = async () => ({ records: pageRecords, hasMore: false })
   const controller = { follow: originalFollow, page: originalPage }
-  const warnings = []
-  const dispose = apply({
-    sessionController: controller,
-    logger: { warn: message => warnings.push(message) },
-  })
+
+  const { dispose, warnings } = activate(controller)
 
   assert.equal(controller.follow === originalFollow, false)
   assert.equal(controller.page === originalPage, false)
@@ -157,11 +203,8 @@ test('trimming failures fall back to the original frame and page', async () => {
     page: originalPage,
     events: async () => ({ records: badPageRecords, hasMore: false }),
   }
-  const warnings = []
-  const dispose = apply({
-    sessionController: controller,
-    logger: { warn: message => warnings.push(message) },
-  })
+
+  const { dispose, warnings } = activate(controller)
 
   const frames = []
   for await (const frame of controller.follow({}, new AbortController().signal)) frames.push(frame)

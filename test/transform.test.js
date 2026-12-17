@@ -4,6 +4,7 @@ import {
   compactArguments,
   compactLiveEvent,
   compactRecords,
+  createTransform,
   SYNTHETIC_TOOL_NAME,
   pruneUserMessage,
 } from '../transform.js'
@@ -94,7 +95,7 @@ test('compactRecords folds a contiguous successful tool run into one summary pai
   const parsed = JSON.parse(syntheticCall.data.arguments)
   assert.equal(parsed.fromSeq, 3)
   assert.equal(parsed.toSeq, 6)
-  assert.equal(parsed.description, '2 tool calls/1 steps: bash×1,read×1')
+  assert.equal(parsed.description, '2 tool calls/1 step: bash×1,read×1')
 
   const syntheticResult = output[5].event
   assert.equal(syntheticResult.data.message.toolCallId, 'c3-6')
@@ -124,6 +125,22 @@ test('failed tool pairs are kept instead of folded', () => {
   ])
   assert.equal(output[2].event.data.message.toolCallId, 'call-a')
   assert.match(output[2].event.data.message.content[0].text, /^c{1024}…\[omitted 976 chars\]$/)
+})
+
+test('a single successful call stays visible and its result keeps the normal cap', () => {
+  const input = records([
+    turnStart(1),
+    toolCall(2, 'call-a'),
+    toolResult(3, 'call-a', 'a'.repeat(400)),
+    turnEnd(4),
+  ])
+
+  const output = compactRecords(input)
+
+  assert.equal(output[1].event.type, 'tool/call')
+  assert.equal(output[1].event.data.name, 'bash')
+  assert.equal(output[2].event.type, 'tool/result')
+  assert.equal(output[2].event.data.message.content[0].text, `${'a'.repeat(300)}…[omitted 100 chars]`)
 })
 
 test('repeated request headers are dropped after the first one', () => {
@@ -202,4 +219,50 @@ test('non-event frames and malformed records pass through unchanged', () => {
   assert.equal(output[0], entries[0])
   assert.equal(output[1], entries[1])
   assert.equal(output[2].event.type, 'turn/start')
+})
+
+test('createTransform applies custom limits and the requested language', () => {
+  const zh = createTransform({
+    language: 'zh',
+    maxToolResultChars: 10,
+    maxFailedToolResultChars: 20,
+    maxReasoningPreviewChars: 5,
+    maxUserTextChars: 15,
+  })
+
+  const success = zh.compactLiveEvent(toolResult(2, 'call-a', 'a'.repeat(100)))
+  assert.equal(success.data.message.content[0].text, `${'a'.repeat(10)}…[已省略 90 字符]`)
+
+  const failed = zh.compactLiveEvent(toolResult(3, 'call-b', 'b'.repeat(100), { isError: true }))
+  assert.equal(failed.data.message.content[0].text, `${'b'.repeat(20)}…[已省略 80 字符]`)
+
+  const user = zh.compactLiveEvent(event('user/message', 4, {
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'x'.repeat(40) }],
+  }))
+  assert.equal(user.data.content[0].text, `${'x'.repeat(15)}…[已省略 25 字符]`)
+
+  const reasoning = zh.compactLiveEvent(assistantMessage(5, 'visible', {
+    message: {
+      id: 'message-5',
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'reasoning text\nmore' },
+        { type: 'text', text: 'visible' },
+      ],
+      source: { provider: 'deepseek', model: 'deepseek-chat' },
+    },
+  }))
+  assert.equal(reasoning.data.message.content[0].text, 'reaso…')
+
+  const folded = zh.compactRecords(records([
+    turnStart(1),
+    toolCall(2, 'call-a'),
+    toolResult(3, 'call-a', 'ok'),
+    toolCall(4, 'call-b'),
+    toolResult(5, 'call-b', 'ok'),
+    turnEnd(6),
+  ]))
+  assert.equal(folded[1].event.data.name, '工具调用汇总')
+  assert.match(folded[1].event.data.arguments, /2 次工具调用\/1 步/)
 })
