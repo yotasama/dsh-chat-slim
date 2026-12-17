@@ -24,7 +24,7 @@ The full, untrimmed data remains in the session log on disk.
 dsh plugin --profile web add dsh-chat-slim
 ```
 
-From the Web UI, open **Plugins** → **Add plugin**, enter `dsh-chat-slim`, install it, and choose **Enable now** in the finished dialog. Closing the dialog instead leaves it installed but off; switch **Chat history slimming** on later from **Plugins**.
+From the Web UI, open **Plugins** → **Add plugin**, enter `dsh-chat-slim`, install it, and choose **Enable now** in the finished dialog. Closing the dialog instead leaves it installed but off; switch **Chat slim** on later from **Plugins**.
 
 From GitHub before or instead of an npm release:
 
@@ -36,9 +36,9 @@ There are no build scripts. The single peer dependency, `@deepseek-ai/schemaster
 
 ## Verify
 
-1. Open the **Plugins** page and confirm **Chat history slimming** is installed, enabled, and shows the chat-bubble icon; its detail page should show the preview image.
+1. Open the **Plugins** page and confirm **Chat slim** is installed, enabled, and shows the chat-bubble icon; its detail page should show the preview image.
 2. Open a long session and reload it. A run of at least two successful tool calls should appear as one **Tool call summary** row. A single successful call stays expanded, and its long tool output should contain markers such as `…[omitted 120 chars]`.
-3. Disable **Chat history slimming** on the **Plugins** page and reopen the session. The original full history should return, because the log was never changed. If the open session still shows trimmed entries, reload the page.
+3. Disable **Chat slim** on the **Plugins** page and reopen the session. The original full history should return, because the log was never changed. If the open session still shows trimmed entries, reload the page.
 
 ## Configuration
 
@@ -65,7 +65,7 @@ Values outside the accepted range prevent the plugin row from activating.
 
 ## Disable and remove
 
-To stop trimming, disable **Chat history slimming** on the **Plugins** page. No configuration is required to disable it.
+To stop trimming, disable **Chat slim** on the **Plugins** page. No configuration is required to disable it.
 
 ```sh
 # remove the bundle from a profile
