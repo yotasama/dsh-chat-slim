@@ -1,0 +1,52 @@
+{
+  "name": "dsh-chat-slim",
+  "version": "0.1.0",
+  "description": "Compacts the tool-call history shown in the DSH web chat without touching session logs, model context, or tool execution.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yue Niu",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yotasama/dsh-chat-slim.git"
+  },
+  "homepage": "https://github.com/yotasama/dsh-chat-slim#readme",
+  "bugs": {
+    "url": "https://github.com/yotasama/dsh-chat-slim/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "chat",
+    "session",
+    "history",
+    "payload",
+    "compact",
+    "web-ui"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./transform": "./transform.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "transform.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test test/transform.test.js test/index.test.js"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

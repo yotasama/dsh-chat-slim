@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  compactArguments,
+  compactLiveEvent,
+  compactRecords,
+  SYNTHETIC_TOOL_NAME,
+  pruneUserMessage,
+} from '../transform.js'
+import {
+  assistantMessage,
+  event,
+  record,
+  records,
+  stepEnd,
+  stepStart,
+  toolCall,
+  toolResult,
+  turnEnd,
+  turnStart,
+} from './support/events.js'
+
+test('compactArguments keeps the useful bash fields', () => {
+  const compacted = compactArguments('bash', JSON.stringify({
+    description: 'List the project files',
+    command: 'ls -la',
+    filler: 'x'.repeat(2000),
+  }))
+  assert.deepEqual(JSON.parse(compacted), {
+    description: 'List the project files',
+    command: 'ls -la',
+  })
+})
+
+test('compactArguments falls back safely for malformed JSON', () => {
+  assert.equal(compactArguments('read', '{not json'), '{not json')
+})
+
+test('successful live tool results are capped at 300 characters', () => {
+  const compacted = compactLiveEvent(toolResult(2, 'call-1', 'a'.repeat(400)))
+  const text = compacted.data.message.content[0].text
+  assert.equal(text, `${'a'.repeat(300)}…[omitted 100 chars]`)
+  assert.equal(compacted.data.turn, 1)
+})
+
+test('failed tool results keep the error and a larger 1024-character cap', () => {
+  const compacted = compactLiveEvent(toolResult(2, 'call-1', 'b'.repeat(2000), { isError: true }))
+  const text = compacted.data.message.content[0].text
+  assert.match(text, /^b{1024}…\[omitted 976 chars\]$/)
+  assert.deepEqual(compacted.data.error, { code: 'tool-failed', message: 'failed' })
+})
+
+test('compactLiveEvent prunes injected context messages', () => {
+  const compacted = pruneUserMessage(event('user/message', 1, {
+    source: { kind: 'runtime-context' },
+    content: [{ type: 'text', text: 'context'.repeat(100) }],
+  }))
+  assert.match(compacted.data.content[0].text, /injected context omitted: 700 chars \(runtime-context\)/)
+  assert.deepEqual(compacted.data.source, { kind: 'runtime-context' })
+})
+
+test('compactRecords folds a contiguous successful tool run into one summary pair', () => {
+  const input = records([
+    turnStart(1),
+    stepStart(2),
+    toolCall(3, 'call-a', 'bash', { description: 'List files', command: 'ls' }),
+    toolResult(4, 'call-a', 'a'.repeat(1000)),
+    toolCall(5, 'call-b', 'read', { file_path: '/tmp/file' }),
+    toolResult(6, 'call-b', 'b'.repeat(1000)),
+    stepEnd(7),
+    assistantMessage(8, 'Done'),
+    turnEnd(9),
+  ])
+
+  const output = compactRecords(input, { keepLatestReasoning: true })
+
+  // The client journal requires one entry per seq, so the length must not change.
+  assert.equal(output.length, input.length)
+  assert.deepEqual(output.map(entry => entry.event.seq), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+  assert.deepEqual(output.map(entry => entry.event.type), [
+    'turn/start',
+    'step/start',
+    'tool/call',
+    'x',
+    'x',
+    'tool/result',
+    'step/end',
+    'assistant/message',
+    'turn/end',
+  ])
+
+  const syntheticCall = output[2].event
+  assert.equal(syntheticCall.data.name, SYNTHETIC_TOOL_NAME)
+  const parsed = JSON.parse(syntheticCall.data.arguments)
+  assert.equal(parsed.fromSeq, 3)
+  assert.equal(parsed.toSeq, 6)
+  assert.equal(parsed.description, '2 tool calls/1 steps: bash×1,read×1')
+
+  const syntheticResult = output[5].event
+  assert.equal(syntheticResult.data.message.toolCallId, 'c3-6')
+  assert.deepEqual(syntheticResult.data.message.content, [])
+
+  for (const index of [3, 4]) {
+    assert.equal(output[index].event.type, 'x')
+    assert.equal(output[index].event.ignorable, true)
+  }
+})
+
+test('failed tool pairs are kept instead of folded', () => {
+  const input = records([
+    turnStart(1),
+    toolCall(2, 'call-a'),
+    toolResult(3, 'call-a', 'c'.repeat(2000), { isError: true }),
+    turnEnd(4),
+  ])
+
+  const output = compactRecords(input)
+
+  assert.deepEqual(output.map(entry => entry.event.type), [
+    'turn/start',
+    'tool/call',
+    'tool/result',
+    'turn/end',
+  ])
+  assert.equal(output[2].event.data.message.toolCallId, 'call-a')
+  assert.match(output[2].event.data.message.content[0].text, /^c{1024}…\[omitted 976 chars\]$/)
+})
+
+test('repeated request headers are dropped after the first one', () => {
+  const header = (seq) => event('request/header', seq, {
+    reason: 'resume',
+    header: {
+      config: { provider: 'deepseek', model: 'deepseek-chat' },
+      tools: [{ name: 'bash', description: 'Run commands' }],
+    },
+  })
+  const input = records([
+    header(1),
+    assistantMessage(2, 'First'),
+    header(3),
+    assistantMessage(4, 'Second'),
+  ])
+
+  const output = compactRecords(input)
+
+  assert.equal(output[0].event.type, 'request/header')
+  assert.equal(output[0].event.data.header.config.model, 'deepseek-chat')
+  assert.equal(output[1].event.type, 'assistant/message')
+  assert.equal(output[2].event.type, 'x')
+  assert.equal(output[2].event.ignorable, true)
+  assert.equal(output[3].event.type, 'assistant/message')
+})
+
+test('runtime-context user messages are dropped from history pages', () => {
+  const input = records([
+    event('user/message', 1, {
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: 'injected' }],
+    }),
+    assistantMessage(2, 'Answer'),
+  ])
+
+  const output = compactRecords(input)
+  assert.equal(output[0].event.type, 'x')
+  assert.equal(output[0].event.ignorable, true)
+  assert.equal(output[1].event.type, 'assistant/message')
+})
+
+test('the snapshot option keeps only the latest reasoning preview', () => {
+  const reasoning = (seq, text) => assistantMessage(seq, 'visible', {
+    message: {
+      id: `message-${seq}`,
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text },
+        { type: 'text', text: 'visible' },
+      ],
+      source: { provider: 'deepseek', model: 'deepseek-chat' },
+    },
+  })
+  const input = records([
+    reasoning(1, 'first reasoning line\nmore'),
+    reasoning(2, 'second reasoning line\nmore'),
+  ])
+
+  const snapshot = compactRecords(input, { keepLatestReasoning: true })
+  assert.equal(snapshot[0].event.data.message.content.some(block => block.type === 'reasoning'), false)
+  assert.equal(snapshot[1].event.data.message.content[0].text, 'second reasoning line')
+
+  const page = compactRecords(input, { keepLatestReasoning: false })
+  assert.equal(page[0].event.data.message.content.some(block => block.type === 'reasoning'), false)
+  assert.equal(page[1].event.data.message.content.some(block => block.type === 'reasoning'), false)
+})
+
+test('non-event frames and malformed records pass through unchanged', () => {
+  const entries = [
+    { type: 'other', value: 1 },
+    { type: 'event', event: null },
+    record(turnStart(1)),
+  ]
+  const output = compactRecords(entries)
+  assert.equal(output[0], entries[0])
+  assert.equal(output[1], entries[1])
+  assert.equal(output[2].event.type, 'turn/start')
+})

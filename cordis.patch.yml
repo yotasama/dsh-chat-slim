@@ -1,0 +1,5 @@
+# Host plugin row: trim follow/page wire payloads shown by the web chat.
+- insert:
+    - id: dsh-chat-slim
+      name: 'dsh-chat-slim'
+      config: {}
