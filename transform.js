@@ -59,7 +59,6 @@ export function createTransform(input = {}) {
   const SUCCESS_RESULT_MAX = options.maxToolResultChars
   const COMPACTION_PREVIEW_MAX = 200
   const USER_TEXT_MAX = options.maxUserTextChars
-  const HEADER_TOOL_DESC_MAX = 0
 
   function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -181,13 +180,13 @@ export function createTransform(input = {}) {
     if (!Array.isArray(blocks)) return []
     const out = []
     let remaining = maxChars
-    let omitted = 0
+    let dropped = 0
     for (const block of blocks) {
       if (!isRecord(block)) continue
       if (block.type === 'text' && typeof block.text === 'string') {
         const text = block.text
         if (remaining <= 0) {
-          omitted += text.length
+          dropped += text.length
           continue
         }
         if (text.length <= remaining) {
@@ -195,7 +194,6 @@ export function createTransform(input = {}) {
           remaining -= text.length
         } else {
           out.push({ ...block, text: `${text.slice(0, remaining)}${labels.omitted(text.length - remaining)}` })
-          omitted += text.length - remaining
           remaining = 0
         }
         continue
@@ -206,9 +204,8 @@ export function createTransform(input = {}) {
       }
       out.push(pruneBlock(block))
     }
-    if (maxChars > 0 && (remaining === 0 || omitted > 0) && out.every(block => block.type !== 'text')) {
-      out.push({ type: 'text', text: labels.omitted(omitted) })
-    }
+    // Text blocks arriving after the cap was reached still need a visible marker.
+    if (dropped > 0) out.push({ type: 'text', text: labels.omitted(dropped) })
     return out
   }
 
@@ -445,11 +442,11 @@ export function createTransform(input = {}) {
     return cloneEnvelope(event, nextData)
   }
 
-  function headerSignature(header) {
+  function headerSignature(header, reason, startsSeries) {
     const config = header?.config ?? {}
     const tools = Array.isArray(header?.tools) ? header.tools : []
     const names = tools.map(tool => isRecord(tool) ? String(tool.name ?? '') : '')
-    return `${JSON.stringify(config)}::${names.join('|')}`
+    return `${JSON.stringify(config)}::${names.join('|')}::${reason ?? ''}::${startsSeries === true}`
   }
 
   function pruneHeaderEvent(event) {
@@ -458,11 +455,7 @@ export function createTransform(input = {}) {
     const originalTools = Array.isArray(header.tools) ? header.tools : undefined
     const tools = originalTools === undefined
       ? undefined
-      : originalTools.filter(isRecord).map(tool => {
-        const out = { name: String(tool.name ?? '') }
-        if (HEADER_TOOL_DESC_MAX > 0) out.description = truncateText(String(tool.description ?? ''), HEADER_TOOL_DESC_MAX)
-        return out
-      })
+      : originalTools.filter(isRecord).map(tool => ({ name: String(tool.name ?? '') }))
     const nextHeader = {
       config: pruneValue(header.config ?? {}, { maxString: 120, maxArray: 10, maxKeys: 10, maxDepth: 2 }),
     }
@@ -478,8 +471,7 @@ export function createTransform(input = {}) {
     if (event.data?.startsSeries === true) nextData.startsSeries = true
     return {
       event: cloneEnvelope(event, nextData),
-      signature: headerSignature(header),
-      originalReason: data.reason,
+      signature: headerSignature(header, data.reason, data.startsSeries),
       startsSeries: data.startsSeries === true,
     }
   }
@@ -590,7 +582,7 @@ export function createTransform(input = {}) {
     'agent/inbox/spliced',
   ])
 
-  function buildSummary(firstEvent, lastEvent, items) {
+  function buildSummary(items) {
     const toolCounts = new Map()
     const steps = new Set()
     let callCount = 0
@@ -619,7 +611,7 @@ export function createTransform(input = {}) {
   }
 
   function makeSyntheticRunEvents(firstEvent, lastEvent, items) {
-    const { summary, callCount, stepCount } = buildSummary(firstEvent, lastEvent, items)
+    const { summary, callCount, stepCount } = buildSummary(items)
     const firstSeq = firstEvent.seq
     const lastSeq = lastEvent.seq
     const firstTurn = Number.isSafeInteger(firstEvent.data?.turn) ? firstEvent.data.turn : 0
@@ -763,7 +755,7 @@ export function createTransform(input = {}) {
 
       if (event.type === 'request/header') {
         const pruned = pruneHeaderEvent(event)
-        const keep = !seenHeaderSignatures.has(pruned.signature)
+        const keep = pruned.startsSeries || !seenHeaderSignatures.has(pruned.signature)
         seenHeaderSignatures.add(pruned.signature)
         return keep
           ? { kind: 'transparent-keep', entry, event: pruned.event }
@@ -872,11 +864,11 @@ export function createTransform(input = {}) {
         continue
       }
       const originalEvent = events[index]
-      if (item.kind === 'transparent-drop' || dropStepIndexes.has(index) || originalEvent === null) {
+      if (item.kind === 'transparent-drop' || dropStepIndexes.has(index)) {
         out.push({
           ...item.entry,
           type: 'event',
-          event: { type: 'x', seq: originalEvent === null ? index : originalEvent.seq, time: 0, data: {}, ignorable: true },
+          event: { type: 'x', seq: originalEvent.seq, time: 0, data: {}, ignorable: true },
         })
         continue
       }

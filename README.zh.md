@@ -42,7 +42,7 @@ dsh plugin --profile web add github:yotasama/dsh-chat-slim
 
 ## 配置
 
-插件使用默认值即可工作。它没有应用内设置表单。要修改默认值，请在当前 profile 的 `cordis.patch.yml` 中添加按 id 匹配的覆盖项；在本机回环浏览器上，设置页头里的**打开配置文件**会打开这个文件。
+插件使用默认值即可工作。要修改默认值，请在当前 profile 的 `cordis.patch.yml` 中添加按 id 匹配的覆盖项；在本机回环浏览器上，设置页头里的**打开配置文件**会打开这个文件。
 
 ```yaml
 - id: dsh-chat-slim

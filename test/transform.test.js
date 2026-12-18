@@ -143,6 +143,56 @@ test('a single successful call stays visible and its result keeps the normal cap
   assert.equal(output[2].event.data.message.content[0].text, `${'a'.repeat(300)}…[omitted 100 chars]`)
 })
 
+test('text dropped after the cap still gets an omission marker', () => {
+  const compacted = compactLiveEvent(event('tool/result', 1, {
+    turn: 1,
+    message: {
+      role: 'tool',
+      toolCallId: 'call-a',
+      source: { kind: 'tool', callId: 'call-a' },
+      content: [
+        { type: 'text', text: 'a'.repeat(300) },
+        { type: 'text', text: 'b'.repeat(500) },
+      ],
+      isError: false,
+    },
+  }))
+  assert.deepEqual(compacted.data.message.content.map(block => block.text), [
+    'a'.repeat(300),
+    '…[omitted 500 chars]',
+  ])
+})
+
+test('a repeated header that starts a new series or changes reason is kept', () => {
+  const header = (seq, extra = {}) => event('request/header', seq, {
+    reason: 'resume',
+    header: {
+      config: { provider: 'deepseek', model: 'deepseek-chat' },
+      tools: [{ name: 'bash' }],
+    },
+    ...extra,
+  })
+  const input = records([
+    header(1),
+    assistantMessage(2, 'First'),
+    header(3, { startsSeries: true }),
+    assistantMessage(4, 'Second'),
+    header(5, { reason: 'compaction' }),
+    assistantMessage(6, 'Third'),
+  ])
+
+  const output = compactRecords(input)
+
+  assert.deepEqual(output.map(entry => entry.event.type), [
+    'request/header',
+    'assistant/message',
+    'request/header',
+    'assistant/message',
+    'request/header',
+    'assistant/message',
+  ])
+})
+
 test('repeated request headers are dropped after the first one', () => {
   const header = (seq) => event('request/header', seq, {
     reason: 'resume',

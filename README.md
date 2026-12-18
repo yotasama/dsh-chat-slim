@@ -42,7 +42,7 @@ There are no build scripts. The single peer dependency, `@deepseek-ai/schemaster
 
 ## Configuration
 
-The plugin works with its defaults. It has no in-app settings form. To change them, add an id-targeted override to your profile's `cordis.patch.yml`; on a loopback browser, the Settings header's **Open configuration file** action opens that file.
+The plugin works with its defaults. To change them, add an id-targeted override to your profile's `cordis.patch.yml`; on a loopback browser, the Settings header's **Open configuration file** action opens that file.
 
 ```yaml
 - id: dsh-chat-slim
