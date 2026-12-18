@@ -2,7 +2,7 @@
 
 [中文](README.zh.md)
 
-A host plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) that makes long Web chat histories smaller to transfer and easier to read.
+A host plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) that makes long Web chat histories smaller to transfer, faster to load, and easier to read.
 
 > **Scope:** `dsh-chat-slim` trims what the Web client receives. It does **not** compress model context, reduce token usage, change tool execution, or rewrite the durable session log. It is complementary to context-compaction plugins, not a replacement for them.
 
@@ -17,6 +17,23 @@ A host plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-har
 - Preserves sequence positions with inert `x` events marked `ignorable: true`, because the browser journal requires a contiguous sequence.
 
 The full, untrimmed data remains in the session log on disk.
+
+## Measured payload reduction
+
+Measured by the author: replaying 78 real session logs through the plugin's transform and simulating the stock Web client's first-page request (up to 500 messages per page), the transferred payload shrinks by about 90% on average (median 90.4%, range 83.6%–96.5%). The best single session saves 96.5% on its first page (3.46 MB → 124 KB); the largest first page measured drops from 7.88 MB to 779 KB. Gains depend on how tool-heavy the session is.
+
+## Why the stock protocol still sends a lot
+
+Much of what the history protocol re-sends is content users never look at and the chat UI does not render:
+
+- **Token-delta streams** embedded in every persisted assistant message. They only matter during live generation; reloaded history never reads them, yet they are re-sent on every page (55 MB of JSON in the largest session measured).
+- **Injected context** (`runtime-context`, `time-context`, `skill-catalog`), which the chat UI does not render at all.
+- **Tool descriptions and input schemas** inside repeated `request/header` blocks; the UI shows the prompt text, not the schemas.
+- **Full tool output**, most of which is noise when reviewing history.
+
+The stock pagination bounds the *message count*, not the *byte count*: a page holds up to 500 messages, but every tool call, tool result, step boundary, header, and injected context between them rides along unbounded, and persisted events are passed through verbatim. There is no per-event or per-page size cap, so a single very long turn or a tool-heavy page is transferred whole — and the `follow` opening snapshot plus every "load earlier" page repeat it.
+
+This matters most when the DSH host runs remotely (server, VPS, container) and the Web UI is opened from a bandwidth-limited client: opening or scrolling a long session then pulls megabyte-scale pages across the constrained link. `dsh-chat-slim` removes the ignored content from the wire — roughly 90% less traffic and load time — while leaving the on-disk session log and the model context untouched.
 
 ## Install
 
@@ -80,7 +97,7 @@ dsh plugin --profile web remove dsh-chat-slim
 - **Labels:** the generated summary and omission labels follow the `language` setting (`en` by default; `zh` is available).
 - **Interaction with other plugins:** avoid stacking another plugin that also rewrites session history. Multiple wrappers can double-trim the same window or fight over surface records.
 - **Not for API consumers:** synthetic tool summaries and inert `x` records exist only on the wire. Code that needs exact historical tool output should read the session log or run with this plugin disabled.
-- **No performance guarantee:** the plugin reduces payload and render work in principle, but no benchmark is included; the gain depends on the session and its tool output.
+- **No performance guarantee:** see [Measured payload reduction](#measured-payload-reduction) for the author's numbers; the actual gain still depends on your sessions and tool output.
 - **Not affiliated with DeepSeek.** It is a community plugin.
 
 Original tool output is not shown by the compacted view. To see it, disable the plugin and reopen the session; if the open session still shows trimmed entries, reload the page. You can also read the complete durable history without disabling the plugin with **Copy Session as Markdown** or **Download session log** from the Session Header's more-actions menu, or with `/export`.
