@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-slim",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compacts the tool-call history shown in the DSH web chat without touching session logs, model context, or tool execution.",
   "type": "module",
   "license": "MIT",

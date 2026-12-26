@@ -18,6 +18,17 @@
 
 完整的原始数据仍保存在磁盘上的 Session 日志中。
 
+## 按请求启用最小模式
+
+默认裁剪对所有客户端生效。如果某个客户端想进一步只拿“最小会话内容”，可以在 `session/follow`、`session/page`、`session/events` 的请求参数里额外带上 `chatSlim: 'minimal'`（也接受 `'aggressive'`、`'max'` 或 `true`）：
+
+- **已完成轮次：** 只保留真实用户消息、最终助手回复（文本/图片）和轮次边界及少量控制事件（标题、模型、权限、审批、重试等），工具调用、工具结果、思考、请求头、用量和中间助手消息全部丢弃。
+- **进行中轮次：** 保留真实用户消息和已输出的助手文本；其余过程事件压缩为一条 `chat-slim/status` 事件，`data.status` 为 `thinking`（正在思考）或 `tool`（正在调用工具），并附带本地化 `text`。
+- **助手流：** 保留文本增量与图片块；思考增量清空文本；工具参数增量、用量和其他块边界会被替换为惰性 `slim/noop` 分片。
+- 该模式按请求生效，不影响默认请求和其他客户端；不传该参数时行为与之前完全一致。
+- 最小模式会省略被删除的事件，因此 `seq` 可以是不连续的；客户端需要能容忍跳号。若某一页的事件全部被省略，会保留一条 `x` 边界标记以便继续向前翻页。
+- 由于 DSH Gateway 会丢弃未声明的请求字段，客户端还可以发送标准窗口 `maxMessages: 499` 且 `turnWindow: { minMessages: 49, minTurns: 2 }` 作为最小模式哨兵；插件识别后会在调用原始 controller 前恢复为 `maxMessages: 500`、`turnWindow: { minMessages: 50, minTurns: 2 }`（历史页移除 `turnWindow`）。即使未安装插件，这组参数也是合法的标准请求。
+
 ## 实测传输量下降
 
 作者实测：把 78 个真实会话日志逐个过一遍插件裁剪、并模拟官方 Web 客户端的首屏请求（每页最多 500 条消息），传输体积平均减少约 90%（中位数 90.4%，范围 83.6%–96.5%），其中单个会话首屏最高节约 96.5%（3.46 MB → 124 KB）；实测最大的首屏从 7.88 MB 降到 779 KB。收益大小取决于会话中工具输出的多少。
@@ -49,7 +60,7 @@ dsh plugin --profile web add dsh-chat-slim
 dsh plugin --profile web add github:yotasama/dsh-chat-slim
 ```
 
-没有构建脚本；唯一的 peer 依赖 `@deepseek-ai/schemastery` 由 DSH 提供。测试刚发布的版本时建议固定版本号（例如 `dsh-chat-slim@0.1.0`），因为 pnpm 在不固定版本时可能解析到至少发布满 24 小时的最新版本。
+没有构建脚本；唯一的 peer 依赖 `@deepseek-ai/schemastery` 由 DSH 提供。测试刚发布的版本时建议固定版本号（例如 `dsh-chat-slim@0.2.0`），因为 pnpm 在不固定版本时可能解析到至少发布满 24 小时的最新版本。
 
 ## 验证
 

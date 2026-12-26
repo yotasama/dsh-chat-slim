@@ -12,7 +12,7 @@ npm install
 npm test
 npm pack --dry-run
 npm publish --access public
-git tag v0.1.0
+git tag v0.2.0
 git push --tags
 ```
 
@@ -23,7 +23,7 @@ The npm name `dsh-chat-slim` was unclaimed when this project was prepared. Confi
 In a fresh profile, or after disabling the local bundle:
 
 ```sh
-dsh plugin --profile web add dsh-chat-slim@0.1.0
+dsh plugin --profile web add dsh-chat-slim@0.2.0
 ```
 
 Installing with an explicit version avoids pnpm skipping a release that is less than 24 hours old. Open the **Plugins** page, confirm the title, description, icon, and detail page, then verify the behaviour described in `README.md`.

@@ -18,6 +18,17 @@ A host plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-har
 
 The full, untrimmed data remains in the session log on disk.
 
+## Per-request minimal mode
+
+The default trimming applies to every client. A client that wants only minimal session content can pass `chatSlim: 'minimal'` (also accepts `'aggressive'`, `'max'`, or `true`) in the arguments of `session/follow`, `session/page`, or `session/events`:
+
+- **Completed turns:** only real human messages, the final assistant reply (text/images), and turn boundaries plus a small set of control events (title, model, permissions, approvals, retries) are kept. Tool calls, tool results, reasoning, request headers, usage, and intermediate assistant messages are dropped.
+- **Open turns:** human messages and assistant text already shown stay; all other process events collapse into one `chat-slim/status` event whose `data.status` is `thinking` or `tool`, with a localized `text` fallback.
+- **Assistant streams:** text deltas and image blocks are kept; reasoning deltas are blanked, and tool-argument deltas, usage, and other block boundaries become inert `slim/noop` chunks.
+- The mode is per request and does not affect default requests or other clients; omitting the field keeps the previous behavior unchanged.
+- Minimal mode drops omitted events, so `seq` values can be sparse; clients must tolerate gaps. If every event in a page is omitted, one inert `x` boundary marker remains so pagination can advance.
+- Because the DSH Gateway strips undeclared request fields, clients may also send the standard window `maxMessages: 499` with `turnWindow: { minMessages: 49, minTurns: 2 }` as a minimal-mode sentinel. The plugin restores `maxMessages: 500` and `turnWindow: { minMessages: 50, minTurns: 2 }` before calling the original controller (history pages drop `turnWindow`). The sentinel is a valid standard request even when the plugin is absent.
+
 ## Measured payload reduction
 
 Measured by the author: replaying 78 real session logs through the plugin's transform and simulating the stock Web client's first-page request (up to 500 messages per page), the transferred payload shrinks by about 90% on average (median 90.4%, range 83.6%–96.5%). The best single session saves 96.5% on its first page (3.46 MB → 124 KB); the largest first page measured drops from 7.88 MB to 779 KB. Gains depend on how tool-heavy the session is.
@@ -49,7 +60,7 @@ From GitHub before or instead of an npm release:
 dsh plugin --profile web add github:yotasama/dsh-chat-slim
 ```
 
-There are no build scripts. The single peer dependency, `@deepseek-ai/schemastery`, is provided by DSH. Pinning a version (for example `dsh-chat-slim@0.1.0`) is recommended when trying a release you just published, because pnpm may resolve an unpinned spec to a version that is at least 24 hours old.
+There are no build scripts. The single peer dependency, `@deepseek-ai/schemastery`, is provided by DSH. Pinning a version (for example `dsh-chat-slim@0.2.0`) is recommended when trying a release you just published, because pnpm may resolve an unpinned spec to a version that is at least 24 hours old.
 
 ## Verify
 

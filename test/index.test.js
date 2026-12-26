@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apply, Config, inject, name } from '../index.js'
 import {
+  assistantMessage,
   records,
+  stepStart,
   toolCall,
   toolResult,
   turnEnd,
@@ -214,6 +216,109 @@ test('trimming failures fall back to the original frame and page', async () => {
   assert.equal(warnings.length, 2)
   assert.match(warnings[0], /follow frame trimming failed/)
   assert.match(warnings[1], /page history trimming failed/)
+
+  dispose()
+})
+
+test('chatSlim: minimal enables aggressive per-request trimming for follow and history', async () => {
+  const snapshotRecords = records([
+    turnStart(1),
+    stepStart(2),
+    toolCall(3, 'call-a'),
+    toolResult(4, 'call-a', 'a'.repeat(1000)),
+    assistantMessage(5, 'Final reply'),
+    turnEnd(6),
+  ])
+  const originalFollow = async function* () {
+    yield { type: 'snapshot', cursor: 6, records: snapshotRecords, hasMore: false }
+    yield { type: 'event', event: stepStart(7) }
+    yield {
+      type: 'assistant-stream',
+      frame: { type: 'chunk', attemptId: 'a', revision: 1, chunk: { type: 'reasoning-delta', index: 0, text: 'secret' } },
+    }
+  }
+  const originalPage = async () => ({ records: snapshotRecords, hasMore: false })
+  const controller = { follow: originalFollow, page: originalPage, events: originalPage }
+
+  const { dispose } = activate(controller)
+
+  const minimalFrames = []
+  for await (const frame of controller.follow({ chatSlim: 'minimal' }, new AbortController().signal)) {
+    minimalFrames.push(frame)
+  }
+  assert.deepEqual(minimalFrames[0].records.map(entry => entry.event.type), [
+    'turn/start',
+    'assistant/message',
+    'turn/end',
+  ])
+  assert.equal(minimalFrames[0].records[1].event.data.message.content[0].text, 'Final reply')
+  assert.equal(minimalFrames[1].event.type, 'chat-slim/status')
+  assert.equal(minimalFrames[1].event.data.status, 'thinking')
+  assert.equal(minimalFrames[2].frame.chunk.type, 'reasoning-delta')
+  assert.equal(minimalFrames[2].frame.chunk.text, '')
+
+  const minimalPage = await controller.page({ chatSlim: 'minimal' })
+  assert.deepEqual(minimalPage.records.map(entry => entry.event.type), [
+    'turn/start',
+    'assistant/message',
+    'turn/end',
+  ])
+
+  const normalFrames = []
+  for await (const frame of controller.follow({}, new AbortController().signal)) normalFrames.push(frame)
+  assert.equal(normalFrames[0].records[1].event.type, 'step/start')
+  assert.equal(normalFrames[0].records[2].event.type, 'tool/call')
+
+  dispose()
+})
+
+test('minimal sentinel restores the standard window before calling the original controller', async () => {
+  const seen = []
+  const snapshot = { type: 'snapshot', cursor: 0, records: [], hasMore: false }
+  const controller = {
+    follow(request) {
+      seen.push(['follow', request])
+      return (async function* () {
+        yield snapshot
+      })()
+    },
+    page(request) {
+      seen.push(['page', request])
+      return { records: [], hasMore: false }
+    },
+    events(request) {
+      seen.push(['events', request])
+      return { records: [], hasMore: false }
+    },
+  }
+  const { dispose } = activate(controller)
+  const sentinel = {
+    address: { kind: 'session', sessionId: 's' },
+    maxMessages: 499,
+    turnWindow: { minMessages: 49, minTurns: 2 },
+    chatSlim: 'minimal',
+  }
+
+  for await (const _ of controller.follow(sentinel, new AbortController().signal)) {
+    // drain
+  }
+  await controller.page(sentinel)
+  await controller.events(sentinel)
+
+  assert.deepEqual(seen[0][1], {
+    address: { kind: 'session', sessionId: 's' },
+    maxMessages: 500,
+    turnWindow: { minMessages: 50, minTurns: 2 },
+  })
+  assert.deepEqual(seen[1][1], {
+    address: { kind: 'session', sessionId: 's' },
+    maxMessages: 500,
+  })
+  assert.deepEqual(seen[2][1], {
+    address: { kind: 'session', sessionId: 's' },
+    maxMessages: 500,
+  })
+  assert.equal(Object.hasOwn(sentinel, 'chatSlim'), true)
 
   dispose()
 })

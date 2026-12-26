@@ -3,8 +3,12 @@ import test from 'node:test'
 import {
   compactArguments,
   compactLiveEvent,
+  compactMinimalLiveEvent,
+  compactMinimalRecords,
+  compactMinimalStreamFrame,
   compactRecords,
   createTransform,
+  SLIM_STATUS_EVENT,
   SYNTHETIC_TOOL_NAME,
   pruneUserMessage,
 } from '../transform.js'
@@ -315,4 +319,202 @@ test('createTransform applies custom limits and the requested language', () => {
   ]))
   assert.equal(folded[1].event.data.name, '工具调用汇总')
   assert.match(folded[1].event.data.arguments, /2 次工具调用\/1 步/)
+})
+
+test('minimal records keep only human messages, final reply and turn boundaries in a completed turn', () => {
+  const human = event('user/message', 2, {
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'please run the tests' }],
+  })
+  const injected = event('user/message', 3, {
+    source: { kind: 'runtime-context' },
+    content: [{ type: 'text', text: 'huge injected context' }],
+  })
+  const narration = event('assistant/message', 6, {
+    turn: 1,
+    step: 1,
+    stream: [{ chunk: 'ignored' }],
+    message: {
+      id: 'm-narration',
+      role: 'assistant',
+      content: [{ type: 'text', text: 'Let me check the tests first' }],
+      source: { provider: 'deepseek', model: 'deepseek-chat', replayState: { huge: true } },
+    },
+    usage: { totalTokens: 999 },
+  })
+  const final = event('assistant/message', 9, {
+    turn: 1,
+    step: 2,
+    stream: [{ chunk: 'ignored' }],
+    message: {
+      id: 'm-final',
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'hidden chain of thought' },
+        { type: 'text', text: 'All tests pass.' },
+        { type: 'tool-call', toolCallId: 'call-x', name: 'bash', arguments: '{}' },
+      ],
+      toolCalls: [{ id: 'call-x' }],
+      source: { provider: 'deepseek', model: 'deepseek-chat', replayState: { huge: true } },
+    },
+    usage: { totalTokens: 123 },
+  })
+  const input = records([
+    turnStart(1),
+    human,
+    injected,
+    stepStart(4),
+    toolCall(5, 'call-a'),
+    narration,
+    toolResult(7, 'call-a', 'a'.repeat(1000)),
+    stepEnd(8),
+    final,
+    turnEnd(10),
+  ])
+
+  const output = compactMinimalRecords(input)
+  assert.deepEqual(output.map(entry => entry.event.seq), [1, 2, 9, 10])
+  assert.deepEqual(output.map(entry => entry.event.type), [
+    'turn/start',
+    'user/message',
+    'assistant/message',
+    'turn/end',
+  ])
+  assert.equal(output[1].event.data.content[0].text, 'please run the tests')
+  const kept = output[2].event
+  assert.deepEqual(kept.data.message.content, [{ type: 'text', text: 'All tests pass.' }])
+  assert.deepEqual(kept.data.stream, [])
+  assert.equal(kept.data.usage, undefined)
+  assert.equal(kept.data.message.toolCalls, undefined)
+  assert.deepEqual(kept.data.message.source, { provider: 'deepseek', model: 'deepseek-chat' })
+})
+
+test('minimal records collapse an open turn into one status marker after visible text', () => {
+  const input = records([
+    turnStart(1, 2),
+    stepStart(2, 2, 1),
+    assistantMessage(3, 'Checking files...', { turn: 2 }),
+    event('tool/call', 4, { turn: 2, step: 1, callId: 'call-a', name: 'bash', arguments: '{}' }),
+    event('tool/result', 5, {
+      turn: 2,
+      message: { role: 'tool', toolCallId: 'call-a', source: { kind: 'tool', callId: 'call-a' }, content: [{ type: 'text', text: 'x'.repeat(1000) }] },
+    }),
+    event('tool/call', 6, { turn: 2, step: 1, callId: 'call-b', name: 'bash', arguments: '{}' }),
+  ])
+  const output = compactMinimalRecords(input)
+  assert.deepEqual(output.map(entry => entry.event.type), [
+    'turn/start',
+    'assistant/message',
+    SLIM_STATUS_EVENT,
+  ])
+  assert.equal(output[1].event.data.message.content[0].text, 'Checking files...')
+  assert.equal(output[2].event.data.status, 'tool')
+  assert.equal(output[2].event.data.turn, 2)
+
+  const thinking = compactMinimalRecords(records([
+    turnStart(1, 2),
+    event('tool/call', 2, { turn: 2, step: 1, callId: 'call-a', name: 'bash', arguments: '{}' }),
+    event('tool/result', 3, {
+      turn: 2,
+      message: { role: 'tool', toolCallId: 'call-a', source: { kind: 'tool', callId: 'call-a' }, content: [{ type: 'text', text: 'ok' }] },
+    }),
+    stepStart(4, 2, 2),
+  ]))
+  assert.equal(thinking.length, 2)
+  assert.equal(thinking[1].event.type, SLIM_STATUS_EVENT)
+  assert.equal(thinking[1].event.data.status, 'thinking')
+})
+
+test('minimal records keep one inert boundary marker when every event is omitted', () => {
+  const input = records([
+    event('system/message', 1, { text: 'sys' }),
+    event('user/message', 2, { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'ctx' }] }),
+  ])
+  const output = compactMinimalRecords(input)
+  assert.equal(output.length, 1)
+  assert.equal(output[0].event.type, 'x')
+  assert.equal(output[0].event.seq, 1)
+  assert.equal(output[0].event.ignorable, true)
+})
+
+test('minimal modes keep an image-only assistant reply', () => {
+  const imageReply = event('assistant/message', 3, {
+    turn: 1,
+    step: 1,
+    message: {
+      role: 'assistant',
+      content: [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'abc' } }],
+      source: { provider: 'deepseek', model: 'deepseek-chat' },
+    },
+  })
+  const input = records([turnStart(1), assistantMessage(2, 'Checking'), imageReply, turnEnd(4)])
+  const output = compactMinimalRecords(input)
+  assert.deepEqual(output.map(entry => entry.event.seq), [1, 3, 4])
+  assert.equal(output[1].event.data.message.content[0].type, 'image')
+
+  const live = compactMinimalLiveEvent(imageReply, {})
+  assert.equal(live.type, 'assistant/message')
+  assert.equal(live.data.message.content[0].type, 'image')
+})
+
+test('minimal live events coalesce thinking/tool activity into status transitions', () => {
+  const state = {}
+  const input = [
+    turnStart(1),
+    stepStart(2),
+    stepStart(3),
+    toolCall(4, 'call-a'),
+    toolResult(5, 'call-a', 'ok'),
+    stepStart(6),
+    assistantMessage(7, 'Done'),
+    turnEnd(8),
+  ]
+  const output = input.map(item => compactMinimalLiveEvent(item, state))
+  assert.deepEqual(output.map(item => item?.type ?? null), [
+    'turn/start',
+    SLIM_STATUS_EVENT,
+    null,
+    SLIM_STATUS_EVENT,
+    null,
+    SLIM_STATUS_EVENT,
+    'assistant/message',
+    'turn/end',
+  ])
+  assert.equal(output[1].data.status, 'thinking')
+  assert.equal(output[3].data.status, 'tool')
+  assert.equal(output[5].data.status, 'thinking')
+  assert.equal(output[6].data.message.content[0].text, 'Done')
+
+  const synthetic = compactMinimalLiveEvent(event('user/message', 9, {
+    source: { kind: 'runtime-context' },
+    content: [{ type: 'text', text: 'ignored' }],
+  }), state)
+  assert.equal(synthetic, null)
+})
+
+test('minimal stream frames keep text and drop reasoning/tool arguments', () => {
+  const frame = compactMinimalStreamFrame({
+    type: 'chunk',
+    attemptId: 'a',
+    revision: 3,
+    chunk: { type: 'reasoning-delta', index: 0, text: 'secret' },
+  })
+  assert.equal(frame.chunk.type, 'reasoning-delta')
+  assert.equal(frame.chunk.text, '')
+
+  const text = compactMinimalStreamFrame({
+    type: 'chunk',
+    attemptId: 'a',
+    revision: 4,
+    chunk: { type: 'text-delta', index: 1, text: 'hello' },
+  })
+  assert.equal(text.chunk.text, 'hello')
+
+  const tool = compactMinimalStreamFrame({
+    type: 'chunk',
+    attemptId: 'a',
+    revision: 5,
+    chunk: { type: 'tool-call-delta', index: 2, id: 'c', name: 'bash', argumentsDelta: '{"cmd":"ls"}' },
+  })
+  assert.equal(tool.chunk.type, 'slim/noop')
 })

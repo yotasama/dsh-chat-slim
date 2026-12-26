@@ -18,6 +18,8 @@ const LABELS = Object.freeze({
     injectedContext: (chars, kind) => `…[injected context omitted: ${chars} chars (${kind || 'context'})]`,
     steps: count => `/${count} step${count === 1 ? '' : 's'}`,
     toolCalls: count => `${count} tool call${count === 1 ? '' : 's'}`,
+    thinking: 'Thinking…',
+    callingTool: 'Calling tool…',
   }),
   zh: Object.freeze({
     syntheticToolName: '工具调用汇总',
@@ -25,8 +27,13 @@ const LABELS = Object.freeze({
     injectedContext: (chars, kind) => `…[注入上下文已省略 ${chars} 字符（${kind || 'context'}）]`,
     steps: count => `/${count} 步`,
     toolCalls: count => `${count} 次工具调用`,
+    thinking: '正在思考…',
+    callingTool: '正在调用工具…',
   }),
 })
+
+/** Event type sent to clients that request `chatSlim: 'minimal'`. */
+export const SLIM_STATUS_EVENT = 'chat-slim/status'
 
 function positiveLimit(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback
@@ -232,6 +239,13 @@ export function createTransform(input = {}) {
     if (!Array.isArray(content)) return false
     return content.some(block => isRecord(block) && block.type === 'text'
       && typeof block.text === 'string' && block.text.trim() !== '')
+  }
+
+  function hasVisibleAssistantContent(event) {
+    if (hasVisibleText(event)) return true
+    if (event.type !== 'assistant/message') return false
+    const content = event.data?.message?.content
+    return Array.isArray(content) && content.some(block => isRecord(block) && block.type === 'image')
   }
 
   function isOrchestratorAssistant(event) {
@@ -889,9 +903,323 @@ export function createTransform(input = {}) {
     }
     return out
   }
+
+  // ---------------------------------------------------------------------------
+  // Minimal ("chatSlim: 'minimal'") mode used by mobile clients.
+  // Completed turns keep only human messages + the final reply + turn metadata.
+  // An open turn keeps human messages + visible assistant text, and collapses
+  // reasoning/tool work into a tiny `chat-slim/status` marker.
+  // ---------------------------------------------------------------------------
+
+  const MINIMAL_CONTROL_KEEP = new Set([
+    'turn/start',
+    'turn/end',
+    'session',
+    'session/title',
+    'model/selection',
+    'permission/preset',
+    'sandbox/mode',
+    'approval/policy',
+    'approval/asked',
+    'approval/decided',
+    'llm/retry',
+  ])
+
+  function inertEvent(event) {
+    return { type: 'x', seq: event.seq, time: 0, data: {}, ignorable: true }
+  }
+
+  function makeStatusEvent(seq, time, turn, status) {
+    return {
+      type: SLIM_STATUS_EVENT,
+      seq,
+      time,
+      data: {
+        ...(Number.isSafeInteger(turn) ? { turn } : {}),
+        status,
+        text: status === 'tool' ? labels.callingTool : labels.thinking,
+      },
+    }
+  }
+
+  function hasToolCalls(event) {
+    if (event.type !== 'assistant/message') return false
+    const message = event.data?.message
+    if (!isRecord(message)) return false
+    if (Array.isArray(message.toolCalls) && message.toolCalls.length > 0) return true
+    const content = message.content
+    return Array.isArray(content) && content.some(block => isRecord(block) && block.type === 'tool-call')
+  }
+
+  function keepUserMessageFull(event) {
+    const data = event.data ?? {}
+    const blocks = Array.isArray(data.content) ? data.content : []
+    const content = blocks.map((block) => {
+      if (!isRecord(block) || block.type === 'text' || block.type === 'image') return block
+      return pruneBlock(block)
+    })
+    const nextData = {
+      ...data,
+      content,
+      ...(isRecord(data.source) ? { source: pruneSourceForContext(data.source) } : {}),
+    }
+    return cloneEnvelope(event, nextData)
+  }
+
+  function minimalAssistantMessage(event) {
+    const data = event.data ?? {}
+    const message = data.message ?? {}
+    const originalContent = Array.isArray(message.content) ? message.content : []
+    const content = []
+    for (const block of originalContent) {
+      if (!isRecord(block)) continue
+      if (block.type === 'text') {
+        if (typeof block.text === 'string') content.push(block)
+        continue
+      }
+      if (block.type === 'image') content.push(block)
+    }
+    if (content.length === 0 && data.interrupted !== true) return null
+    const nextMessage = { ...message, content, source: pruneAssistantSource(message.source) }
+    delete nextMessage.toolCalls
+    delete nextMessage.reasoning
+    const nextData = { ...data, message: nextMessage, stream: [] }
+    delete nextData.usage
+    delete nextData.toolCalls
+    return cloneEnvelope(event, nextData)
+  }
+
+  function compactMinimalStreamChunk(chunk) {
+    if (!isRecord(chunk)) return chunk
+    switch (chunk.type) {
+      case 'text-delta':
+        return chunk
+      case 'reasoning-delta':
+        return { ...chunk, text: '' }
+      case 'tool-call-delta':
+        return { type: 'slim/noop', index: chunk.index }
+      case 'block-start':
+        return chunk.blockType === 'text' || chunk.blockType === 'image'
+          ? chunk
+          : { type: 'slim/noop', index: chunk.index }
+      case 'block-end': {
+        const block = chunk.block
+        if (isRecord(block) && (block.type === 'text' || block.type === 'image')) return chunk
+        return { type: 'slim/noop', index: chunk.index }
+      }
+      case 'usage':
+        return { type: 'slim/noop', index: chunk.index }
+      default:
+        return chunk
+    }
+  }
+
+  function compactMinimalStreamFrame(frame) {
+    if (!isRecord(frame)) return frame
+    if (frame.type !== 'chunk' || !isRecord(frame.chunk)) return frame
+    return { ...frame, chunk: compactMinimalStreamChunk(frame.chunk) }
+  }
+
+  function compactMinimalAssistantStreamBaseline(baseline) {
+    if (!isRecord(baseline) || !isRecord(baseline.activeAttempt)) return baseline
+    const attempt = baseline.activeAttempt
+    if (!Array.isArray(attempt.stream)) return baseline
+    return {
+      ...baseline,
+      activeAttempt: {
+        ...attempt,
+        stream: attempt.stream.map(chunk => compactMinimalStreamChunk(chunk)),
+      },
+    }
+  }
+
+  /**
+   * Aggressive wire form: for each completed turn keep only human messages,
+   * the last visible assistant reply, turn boundaries and tiny control events.
+   * For an open turn keep human messages + visible assistant text and collapse
+   * reasoning/tool work into one status marker. Omitted events are dropped
+   * (sparse seqs), with one inert boundary marker only for an otherwise empty
+   * page so pagination can still advance.
+   */
+  function compactMinimalRecords(records) {
+    if (!Array.isArray(records)) return records
+    const events = records.map(entry => (
+      isRecord(entry) && entry.type === 'event' && isRecord(entry.event) ? entry.event : null
+    ))
+    const turnOf = new Array(events.length).fill(null)
+    const turnIndices = new Map()
+    const turnHasEnd = new Set()
+    let currentTurn = null
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      if (event === null) continue
+      const data = event.data ?? {}
+      if (Number.isSafeInteger(data.turn)) currentTurn = data.turn
+      let turn = Number.isSafeInteger(data.turn) ? data.turn : null
+      if (turn === null && event.type === 'user/message' && data.source?.kind === 'user') turn = currentTurn
+      if (turn === null) continue
+      turnOf[index] = turn
+      if (!turnIndices.has(turn)) turnIndices.set(turn, [])
+      turnIndices.get(turn).push(index)
+      if (event.type === 'turn/end') turnHasEnd.add(turn)
+    }
+
+    const finalAssistantIndex = new Map()
+    const statusByTurn = new Map()
+    for (const [turn, indices] of turnIndices.entries()) {
+      if (turnHasEnd.has(turn)) {
+        let finalIndex = -1
+        for (const index of indices) {
+          const event = events[index]
+          if (event.type === 'assistant/message' && hasVisibleAssistantContent(event)) finalIndex = index
+        }
+        finalAssistantIndex.set(turn, finalIndex)
+        continue
+      }
+      let lastHumanUser = -1
+      let lastProcessIndex = -1
+      let lastProcessIsTool = false
+      const openCalls = new Set()
+      for (const index of indices) {
+        const event = events[index]
+        if (MINIMAL_CONTROL_KEEP.has(event.type)) continue
+        if (event.type === 'user/message') {
+          if (event.data?.source?.kind === 'user') lastHumanUser = index
+          continue
+        }
+        if (event.type === 'assistant/message' && hasVisibleAssistantContent(event)) continue
+        lastProcessIndex = index
+        lastProcessIsTool = event.type === 'tool/call'
+          || (event.type === 'assistant/message' && hasToolCalls(event))
+        if (event.type === 'tool/call') {
+          const callId = String(event.data?.callId ?? '')
+          if (callId !== '') openCalls.add(callId)
+        } else if (event.type === 'tool/result') {
+          const callId = resultCallId(event)
+          if (callId !== '') openCalls.delete(callId)
+        }
+      }
+      if (lastProcessIndex >= 0 && lastProcessIndex > lastHumanUser) {
+        const status = openCalls.size > 0 || lastProcessIsTool ? 'tool' : 'thinking'
+        statusByTurn.set(turn, { index: lastProcessIndex, status })
+      }
+    }
+
+    const out = []
+    for (let index = 0; index < records.length; index += 1) {
+      const entry = records[index]
+      const event = events[index]
+      if (!isRecord(entry) || entry.type !== 'event' || !isRecord(entry.event) || event === null) {
+        out.push(entry)
+        continue
+      }
+      const data = event.data ?? {}
+      const turn = turnOf[index]
+      let nextEvent = null
+      if (MINIMAL_CONTROL_KEEP.has(event.type)) {
+        nextEvent = pruneGenericEvent(event)
+      } else if (event.type === 'user/message' && data.source?.kind === 'user') {
+        nextEvent = keepUserMessageFull(event)
+      } else if (event.type === 'user/message') {
+        nextEvent = null
+      } else if (turn !== null && turnHasEnd.has(turn)) {
+        if (finalAssistantIndex.get(turn) === index && event.type === 'assistant/message') {
+          nextEvent = minimalAssistantMessage(event)
+        }
+      } else if (turn !== null) {
+        const statusInfo = statusByTurn.get(turn)
+        if (statusInfo !== undefined && statusInfo.index === index) {
+          nextEvent = makeStatusEvent(event.seq, event.time, turn, statusInfo.status)
+        } else if (event.type === 'assistant/message' && hasVisibleAssistantContent(event)) {
+          nextEvent = minimalAssistantMessage(event)
+        }
+      }
+      if (nextEvent === null) continue
+      out.push({
+        ...entry,
+        type: 'event',
+        event: nextEvent,
+      })
+    }
+    if (out.length === 0) {
+      const index = events.findIndex(event => event !== null)
+      if (index >= 0) {
+        out.push({
+          ...records[index],
+          type: 'event',
+          event: inertEvent(events[index]),
+        })
+      }
+    }
+    return out
+  }
+
+  /**
+   * Aggressive live transform. `state` is per follow stream and coalesces
+   * repeated tool/thinking activity into status transitions.
+   */
+  function compactMinimalLiveEvent(event, state = {}) {
+    if (!isRecord(event)) return event
+    const data = event.data ?? {}
+    const turn = Number.isSafeInteger(data.turn) ? data.turn : null
+    const statusEvent = (status) => {
+      if (state.status === status) return null
+      state.status = status
+      return makeStatusEvent(event.seq, event.time, turn, status)
+    }
+    switch (event.type) {
+      case 'turn/start':
+        state.status = null
+        return pruneGenericEvent(event)
+      case 'turn/end':
+        state.status = null
+        return pruneGenericEvent(event)
+      case 'user/message':
+        if (data.source?.kind === 'user') {
+          state.status = null
+          return keepUserMessageFull(event)
+        }
+        return null
+      case 'step/start':
+        return statusEvent('thinking')
+      case 'tool/call':
+      case 'tool/result':
+        return statusEvent('tool')
+      case 'assistant/message': {
+        if (data.interrupted === true && !hasVisibleAssistantContent(event)) {
+          state.status = null
+          return minimalAssistantMessage(event)
+        }
+        if (hasVisibleAssistantContent(event)) {
+          state.status = null
+          return minimalAssistantMessage(event)
+        }
+        if (hasToolCalls(event)) return statusEvent('tool')
+        if (hasReasoning(event)) return statusEvent('thinking')
+        return null
+      }
+      case 'approval/asked':
+      case 'approval/decided':
+      case 'approval/policy':
+      case 'permission/preset':
+      case 'sandbox/mode':
+      case 'model/selection':
+      case 'session/title':
+      case 'session':
+      case 'llm/retry':
+        return pruneGenericEvent(event)
+      default:
+        return null
+    }
+  }
+
   return {
     compactLiveEvent,
     compactRecords,
+    compactMinimalLiveEvent,
+    compactMinimalRecords,
+    compactMinimalStreamFrame,
+    compactMinimalAssistantStreamBaseline,
     compactArguments,
     pruneHeaderEvent,
     pruneUserMessage,
@@ -911,6 +1239,10 @@ const defaultTransform = createTransform()
 export const {
   compactLiveEvent,
   compactRecords,
+  compactMinimalLiveEvent,
+  compactMinimalRecords,
+  compactMinimalStreamFrame,
+  compactMinimalAssistantStreamBaseline,
   compactArguments,
   pruneHeaderEvent,
   pruneUserMessage,
